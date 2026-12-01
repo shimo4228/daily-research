@@ -13,7 +13,8 @@ setup() {
   source "$LIB_DIR/notes.sh"
   # Slack には出さない: 既定は webhook 無し。送る試験は webhook ファイルを置き、POST を記録で差し替える
   export DR_SLACK_WEBHOOK_FILE="$TMP/no-webhook"
-  _notes_slack_post() { cat > "$TMP/slack.json"; echo "$1" > "$TMP/slack.url"; echo 200; }
+  _notes_slack_post() { { cat; echo; } >> "$TMP/slack.jsonl"; echo "$1" > "$TMP/slack.url"; echo 200; }
+  export DR_SLACK_INTERVAL=0
   export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 }
@@ -183,52 +184,78 @@ github_origin() {
   export DR_SLACK_WEBHOOK_FILE="$TMP/webhook"
 }
 
-@test "notes_publish posts GitHub links to this run's new .md notes after the push" {
+# jq 式で slack.jsonl の n 通目 (0 起点) を見る
+posted() { jq -rs ".[$1]$2" "$TMP/slack.jsonl"; }
+posted_count() { jq -s length "$TMP/slack.jsonl"; }
+
+@test "notes_publish posts this run's new .md notes in full, one message each, with a GitHub link" {
   notes_repo
   github_origin
-  echo new > "$TMP/notes/daily-research/2026-11-15_wide_ノート.md"
+  printf -- '---\ndate: x\n---\n\n# 題\n\n本文 <a> & `b`\n' > "$TMP/notes/daily-research/2026-11-15_wide_ノート.md"
+  printf '# 二本目\n' > "$TMP/notes/daily-research/2026-11-15_x.md"
   echo x > "$TMP/notes/daily-research/memo.txt"
   notes_publish "$TMP/notes" 2026-11-15 daily-research 1
-  grep -q "Notes links: sent to Slack" "$LOG_FILE"
+  grep -q "Notes Slack: sent 2 note(s) in full" "$LOG_FILE"
   [ "$(cat "$TMP/slack.url")" = "https://hooks.example.invalid/x" ]
-  text=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["text"])' "$TMP/slack.json")
-  echo "$text" | grep -qF "*Daily Research 2026-11-15*"
-  echo "$text" | grep -qF "<https://github.com/owner/notes/blob/main/daily-research/2026-11-15_wide_%E3%83%8E%E3%83%BC%E3%83%88.md|2026-11-15_wide_ノート>"
-  refute_grep -q "memo.txt" <<< "$text"
-  refute_grep -q "a.md" <<< "$text"
+  [ "$(posted_count)" -eq 2 ]
+  jq -rs '.[].blocks[0].text' "$TMP/slack.jsonl" > "$TMP/bodies"
+  grep -qF '本文 <a> & `b`' "$TMP/bodies"
+  grep -qF '# 二本目' "$TMP/bodies"
+  refute_grep -q "date: x" "$TMP/bodies"
+  jq -rs '.[].blocks[1].elements[0].text' "$TMP/slack.jsonl" > "$TMP/links"
+  grep -qF "<https://github.com/owner/notes/blob/main/daily-research/2026-11-15_wide_%E3%83%8E%E3%83%BC%E3%83%88.md|2026-11-15_wide_ノート>" "$TMP/links"
 }
 
-@test "notes_publish posts nothing when the push fails" {
+@test "notes_publish posts the full note without a link when the push fails" {
   notes_repo
   github_origin
   git -C "$TMP/notes" remote set-url --push origin "$TMP/does-not-exist.git"
   echo new > "$TMP/notes/daily-research/b.md"
   notes_publish "$TMP/notes" 2026-11-15 daily-research 1
-  [ ! -e "$TMP/slack.json" ]
+  [ "$(posted 0 .blocks[0].text)" = "new" ]
+  [ "$(posted 0 '.blocks|length')" -eq 1 ]
 }
 
 @test "notes_publish posts nothing when no note was committed in this run" {
   notes_repo
   github_origin
   notes_publish "$TMP/notes" 2026-11-15 daily-research 1
-  [ ! -e "$TMP/slack.json" ]
+  [ ! -e "$TMP/slack.jsonl" ]
 }
 
-@test "notes_link_digest skips without a webhook file, and for a non-GitHub origin" {
+@test "notes_slack_send skips without a webhook file" {
   notes_repo
-  notes_link_digest "$TMP/notes" 2026-11-15 daily-research/b.md
-  grep -q "Notes links: skipped (no Slack webhook" "$LOG_FILE"
-  echo https://hooks.example.invalid/x > "$TMP/webhook"
-  DR_SLACK_WEBHOOK_FILE="$TMP/webhook" notes_link_digest "$TMP/notes" 2026-11-15 daily-research/b.md
-  grep -q "origin is not a github.com repo" "$LOG_FILE"
-  [ ! -e "$TMP/slack.json" ]
+  notes_slack_send "$TMP/notes" 2026-11-15 1 daily-research/a.md
+  grep -q "Notes Slack: skipped (no Slack webhook" "$LOG_FILE"
+  [ ! -e "$TMP/slack.jsonl" ]
 }
 
-@test "notes_link_digest returns 0 and warns when the Slack post fails" {
+@test "notes_slack_send falls back to one message of links for notes Slack rejects, under errexit" {
   notes_repo
   github_origin
-  _notes_slack_post() { cat > /dev/null; echo 500; }
-  run notes_link_digest "$TMP/notes" 2026-11-15 daily-research/b.md
-  [ "$status" -eq 0 ]
-  grep -q "WARN: notes links — Slack post failed (http=500" "$LOG_FILE"
+  _notes_slack_post() {
+    local body; body=$(cat)
+    printf '%s\n' "$body" >> "$TMP/slack.jsonl"
+    case "$body" in *blocks*) echo 400 ;; *) echo 200 ;; esac
+  }
+  set -Eeuo pipefail
+  notes_slack_send "$TMP/notes" 2026-11-15 1 daily-research/a.md daily-research/missing.md
+  grep -q "post failed (http=400" "$LOG_FILE"
+  grep -q "2 note(s) not sent in full" "$LOG_FILE"
+  [ "$(posted_count)" -eq 2 ]
+  posted 1 .text | grep -qF "<https://github.com/owner/notes/blob/main/daily-research/a.md|a>"
+  posted 1 .text | grep -qF "|missing>"
+}
+
+@test "notes_publish posts the full note without a link when there is no remote or it is not on GitHub" {
+  notes_repo
+  github_origin
+  git -C "$TMP/notes" remote set-url origin "$TMP/remote.git"
+  echo one > "$TMP/notes/daily-research/b.md"
+  notes_publish "$TMP/notes" 2026-11-15 daily-research 1
+  git -C "$TMP/notes" remote remove origin
+  echo two > "$TMP/notes/daily-research/c.md"
+  notes_publish "$TMP/notes" 2026-11-16 daily-research 1
+  [ "$(jq -rs '[.[].blocks[0].text]|join(",")' "$TMP/slack.jsonl")" = "one,two" ]
+  [ "$(jq -rs '[.[].blocks|length]|join(",")' "$TMP/slack.jsonl")" = "1,1" ]
 }
