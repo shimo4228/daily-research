@@ -57,6 +57,13 @@ def _write(tmp_path, name, text):
         ('ant_profile = "../x"', "ant_profile"),
         ('ant_profile = ""', "ant_profile"),
         ('ant_profile = "--help"', "ant_profile"),
+        # 1 未満は実額を報告額より低く数え、上限の判定を甘くする
+        ("cost_multiplier = 0.9", "cost_multiplier"),
+        ("cost_multiplier = 6", "cost_multiplier"),
+        ('cost_multiplier = "1.45"', "cost_multiplier"),
+        ("cycle_start_day = 0", "cycle_start_day"),
+        ("cycle_start_day = 29", "cycle_start_day"),
+        ("cycle_start_day = 20.0", "cycle_start_day"),
     ],
     ids=[
         "quoted-number",
@@ -71,6 +78,12 @@ def _write(tmp_path, name, text):
         "path-like-ant-profile",
         "empty-ant-profile",
         "option-like-ant-profile",
+        "multiplier-below-1",
+        "multiplier-above-max",
+        "quoted-multiplier",
+        "cycle-day-0",
+        "cycle-day-29",
+        "float-cycle-day",
     ],
 )
 def test_billing_config_rejects_and_names_the_key(monkeypatch, capsys, tmp_path, body, named):
@@ -95,7 +108,9 @@ def test_billing_config_accepts_equal_caps(monkeypatch, capsys, tmp_path):
     )
     rc, out, err = run_cmd(monkeypatch, capsys, ["billing-config", cfg])
     assert rc == 0, err
-    assert out.rstrip("\n") == "api\t/x/env\t5\t5\t3.5\t1.5\t1\t0.25\t5\t2.25\tenv_file\tdefault"
+    assert (
+        out.rstrip("\n") == "api\t/x/env\t5\t5\t3.5\t1.5\t1\t0.25\t5\t2.25\tenv_file\tdefault\t1\t1"
+    )
 
 
 @pytest.mark.unit
@@ -107,7 +122,19 @@ def test_billing_config_emits_ant_credential_and_profile(monkeypatch, capsys, tm
     )
     rc, out, err = run_cmd(monkeypatch, capsys, ["billing-config", cfg])
     assert rc == 0, err
-    assert out.rstrip("\n").split("\t")[-2:] == ["ant", "dr-1"]
+    assert out.rstrip("\n").split("\t")[-4:-2] == ["ant", "dr-1"]
+
+
+@pytest.mark.unit
+def test_billing_config_emits_cost_multiplier_and_cycle_start_day(monkeypatch, capsys, tmp_path):
+    cfg = _write(
+        tmp_path,
+        "c.toml",
+        '[billing]\nmode = "api"\ncost_multiplier = 1.45\ncycle_start_day = 20\n',
+    )
+    rc, out, err = run_cmd(monkeypatch, capsys, ["billing-config", cfg])
+    assert rc == 0, err
+    assert out.rstrip("\n").split("\t")[-2:] == ["1.45", "20"]
 
 
 # === billing: env-key ===

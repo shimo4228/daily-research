@@ -2268,8 +2268,15 @@ def cmd_expect_check(argv: list[str]) -> int:
 #   call2_max_usd   呼2 1 回の --max-budget-usd
 #   audit_max_usd          呼3 (照合監査) 第 1 段 1 回の --max-budget-usd
 #   audit_confirm_max_usd  呼3 第 2 段 1 回 (候補 1 件) の --max-budget-usd
+#   cost_multiplier 1.0〜5.0 (既定 1.0)。claude が報告する total_cost_usd に掛けて実額 (Console の請求) にする倍率。
+#                   ant に替えた 2026-11-19 以降、Console の実額は報告額の約 1.45 倍だった (plan
+#                   docs/plans/budget-100-two-lines.md)。上限・予約額・*_max_usd はすべて実額で書き、
+#                   --max-budget-usd (claude の単位) には *_max_usd / cost_multiplier を渡す。1 未満は上限の判定を
+#                   甘くするので受け付けない
+#   cycle_start_day 1〜28 (既定 1 = 暦月)。月の上限を数える期間の始まりの日 (クレジットの付与日)。
+#                   date の日がこれ以上ならその月のこの日から、未満なら前月のこの日から、次の同じ日の前日まで
 # 呼3 の 2 つの既定は試作の実測 (2026-11-08、opus、本番ノート 12 本) の最大のおよそ 2〜3 倍。
-# 支出の正本は state/api-spend.jsonl (1 呼び出し 1 行、claude が報告する total_cost_usd)。
+# 支出の正本は state/api-spend.jsonl (1 呼び出し 1 行、claude が報告する total_cost_usd × cost_multiplier)。
 # invariant: line を始めるのは「月・日の残額 >= line の予約額」のときだけ。line の予約額 =
 # call1_max + call2_max、[audit] enabled なら呼3 の予約額 (audit_max + AUDIT_MAX_CONFIRM × audit_confirm_max)
 # を足す。--max-budget-usd が各呼び出しを抑えるので、上限の超過は最後の 1 turn 分に収まる。
@@ -2286,7 +2293,11 @@ _BILLING_DEFAULTS = {
     "call2_max_usd": 1.5,
     "audit_max_usd": 1.0,
     "audit_confirm_max_usd": 0.25,
+    "cost_multiplier": 1.0,
+    "cycle_start_day": 1,
 }
+COST_MULTIPLIER_MAX = 5.0
+CYCLE_START_DAY_MAX = 28  # どの月にもある日
 _BILLING_USD_KEYS = (
     "monthly_cap_usd",
     "daily_cap_usd",
@@ -2328,6 +2339,21 @@ def _billing(cfg: dict[str, object]) -> dict[str, str | float]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
             raise ValueError(f"[billing].{k} must be a number > 0, got {v!r}")
         b[k] = float(v)
+    m = b["cost_multiplier"]
+    if (
+        isinstance(m, bool)
+        or not isinstance(m, (int, float))
+        or not 1.0 <= m <= COST_MULTIPLIER_MAX
+    ):
+        raise ValueError(
+            f"[billing].cost_multiplier must be a number in 1..{COST_MULTIPLIER_MAX:g}, got {m!r}"
+        )
+    b["cost_multiplier"] = float(m)
+    c = b["cycle_start_day"]
+    if isinstance(c, bool) or not isinstance(c, int) or not 1 <= c <= CYCLE_START_DAY_MAX:
+        raise ValueError(
+            f"[billing].cycle_start_day must be an integer in 1..{CYCLE_START_DAY_MAX}, got {c!r}"
+        )
     b["audit_reserve"] = b["audit_max_usd"] + AUDIT_MAX_CONFIRM * b["audit_confirm_max_usd"]
     b["line_reserve"] = b["call1_max_usd"] + b["call2_max_usd"]
     if _audit(cfg)["enabled"]:
@@ -2344,7 +2370,8 @@ def _billing(cfg: dict[str, object]) -> dict[str, str | float]:
 
 # --- billing-config <config_path>: [billing] (と予約額に効く [audit]) を検証して 1 行 TSV で出力 ---
 # mode \t env_file \t monthly_cap \t daily_cap \t call1_max \t call2_max \t audit_max \t audit_confirm_max
-# \t line_reserve \t audit_reserve \t credential \t ant_profile。予約額は _billing の invariant の注記。不正は rc 2。
+# \t line_reserve \t audit_reserve \t credential \t ant_profile \t cost_multiplier \t cycle_start_day。
+# 予約額は _billing の invariant の注記。不正は rc 2。
 def cmd_billing_config(argv: list[str]) -> int:
     if not argv:
         print("usage: billing-config <config_path>", file=sys.stderr)
@@ -2359,7 +2386,12 @@ def cmd_billing_config(argv: list[str]) -> int:
         "\t".join(
             [b["mode"], b["env_file"]]
             + [f"{b[k]:g}" for k in (*_BILLING_USD_KEYS, "line_reserve", "audit_reserve")]
-            + [b["credential"], b["ant_profile"]]
+            + [
+                b["credential"],
+                b["ant_profile"],
+                f"{b['cost_multiplier']:g}",
+                str(b["cycle_start_day"]),
+            ]
         )
     )
     return 0
@@ -2441,13 +2473,26 @@ def cmd_env_key(argv: list[str]) -> int:
 _LEDGER_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
-def _spend_totals(ledger: str, date_s: str) -> tuple[float, float, list[str]]:
-    """(month_total, day_total, unreadable)。unreadable は読めない行の "line N (理由)" で、
+def _cycle_bounds(date_s: str, cycle_start_day: int) -> tuple[str, str]:
+    """date_s を含む課金期間の [start, end) を YYYY-MM-DD で返す。期間は cycle_start_day から次の月の同じ日の
+    前日まで (cycle_start_day = 1 は暦月)。YYYY-MM-DD の文字列は辞書順が日付順なので、そのまま比べられる。"""
+    y, m, d = (int(x) for x in date_s.split("-"))
+    if d < cycle_start_day:
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+    return f"{y:04d}-{m:02d}-{cycle_start_day:02d}", f"{ny:04d}-{nm:02d}-{cycle_start_day:02d}"
+
+
+def _spend_totals(
+    ledger: str, date_s: str, cycle_start_day: int = 1
+) -> tuple[float, float, list[str]]:
+    """(month_total, day_total, unreadable)。month_total は date_s を含む課金期間 (_cycle_bounds) の合計。unreadable は読めない行の "line N (理由)" で、
     呼ぶ側が名指して止める — 黙って捨てるとその費用が累計から消え、上限の判定が甘くなる。
     行ごとに UTF-8 として decode する: 壊れた byte はその行だけを読めない行にし、台帳全体の
     UnicodeDecodeError (traceback = rc 1 = 「上限で止めた」と読まれる) にしない。
     台帳が無いのは 0 円 (初回)。開けないのは OSError のまま呼ぶ側へ。"""
     month, day, unreadable = 0.0, 0.0, []
+    start, end = _cycle_bounds(date_s, cycle_start_day)
     try:
         with open(ledger, "rb") as f:
             raw_lines = f.read().splitlines()
@@ -2498,14 +2543,16 @@ def _spend_totals(ledger: str, date_s: str) -> tuple[float, float, list[str]]:
         if not isinstance(d, str) or not _LEDGER_DATE_RE.fullmatch(d):
             unreadable.append(f"line {n} (date is not YYYY-MM-DD)")
             continue
-        if d[:7] == date_s[:7]:
+        if start <= d < end:
             month += c
             if d == date_s:
                 day += c
     return month, day, unreadable
 
 
-# --- spend-add <ledger> <date> <line> <call> [fallback_usd]: stdin の claude JSON の費用を台帳に追記 ---
+# --- spend-add <ledger> <date> <line> <call> [fallback_usd] [cost_multiplier]: stdin の claude JSON の費用を台帳に追記 ---
+# 報告された費用は cost_multiplier (既定 1) を掛けた実額で cost_usd に書き、倍率が 1 でなければ報告額を
+# reported_usd、倍率を cost_multiplier に残す。fallback_usd は実額の上限なので倍率を掛けない。
 # JSON に total_cost_usd が無い (timeout で kill された・解析失敗) ときは、その呼び出しが使えた
 # 上限額 fallback_usd を "estimated": true 付きで記録する — 0 円にすると、使ったかもしれない額が
 # 累計から消えて上限の判定が甘くなる。追記した費用を出力。書けなければ rc 1。
@@ -2514,17 +2561,28 @@ def cmd_spend_add(argv: list[str]) -> int:
     import os
 
     if len(argv) < 4:
-        print("usage: spend-add <ledger> <date> <line> <call> [fallback_usd]", file=sys.stderr)
+        print(
+            "usage: spend-add <ledger> <date> <line> <call> [fallback_usd] [cost_multiplier]",
+            file=sys.stderr,
+        )
         return 64
     ledger, date_s, line, call = argv[:4]
     fallback = float(argv[4]) if len(argv) >= 5 else 0.0
-    cost, estimated = None, False
+    mult = float(argv[5]) if len(argv) >= 6 else 1.0
+    if not 1.0 <= mult <= COST_MULTIPLIER_MAX:
+        print(
+            f"spend-add: cost_multiplier must be in 1..{COST_MULTIPLIER_MAX:g}, got {mult!r}",
+            file=sys.stderr,
+        )
+        return 64
+    cost, estimated, reported = None, False, None
     try:
         d = _result_dict(json.loads(sys.stdin.read() or "null")) or {}
         if d.get("total_cost_usd") is not None:
-            cost = float(d["total_cost_usd"])
+            reported = float(d["total_cost_usd"])
+            cost = reported * mult
     except (ValueError, TypeError, AttributeError):
-        cost = None
+        cost, reported = None, None
     if cost is None:
         cost, estimated = fallback, True
     rec = {
@@ -2536,6 +2594,9 @@ def cmd_spend_add(argv: list[str]) -> int:
     }
     if estimated:
         rec["estimated"] = True
+    elif mult != 1.0:
+        rec["reported_usd"] = round(reported, 4)
+        rec["cost_multiplier"] = mult
     os.makedirs(os.path.dirname(ledger) or ".", exist_ok=True)
     fd = os.open(ledger, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -2544,20 +2605,26 @@ def cmd_spend_add(argv: list[str]) -> int:
     return 0
 
 
-# --- spend-gate <ledger> <date> <monthly_cap> <daily_cap> <reserve> ---
+# --- spend-gate <ledger> <date> <monthly_cap> <daily_cap> <reserve> [cycle_start_day] ---
+# 月の累計は date を含む課金期間 (cycle_start_day、既定 1 = 暦月) で数える。
 # 次の line を始めてよいか。"ok|stop \t month_total \t day_total" を出力し、stop は rc 1。
 # 台帳が読めない・読めない行がある場合は rc 2 (上限を判定できない — 呼ぶ側は止める)。
 # rc 2 の stderr は理由 (読めない行は "line N (理由)") を 1 行で出す — billing.sh が log に写す。
 def cmd_spend_gate(argv: list[str]) -> int:
     if len(argv) < 5:
         print(
-            "usage: spend-gate <ledger> <date> <monthly_cap> <daily_cap> <reserve>", file=sys.stderr
+            "usage: spend-gate <ledger> <date> <monthly_cap> <daily_cap> <reserve> [cycle_start_day]",
+            file=sys.stderr,
         )
         return 64
     ledger, date_s = argv[:2]
     monthly, daily, reserve = (float(x) for x in argv[2:5])
+    cycle_start_day = int(argv[5]) if len(argv) >= 6 else 1
+    if not 1 <= cycle_start_day <= CYCLE_START_DAY_MAX:
+        print(f"spend-gate: cycle_start_day must be in 1..{CYCLE_START_DAY_MAX}", file=sys.stderr)
+        return 64
     try:
-        month, day, unreadable = _spend_totals(ledger, date_s)
+        month, day, unreadable = _spend_totals(ledger, date_s, cycle_start_day)
     except OSError as e:
         print(f"spend-gate: cannot read {ledger}: {e}", file=sys.stderr)
         return 2

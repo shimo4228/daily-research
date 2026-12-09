@@ -180,7 +180,7 @@ if [ "$BILLING_MODE" = "api" ]; then
   else
     _cred="key from $BILLING_ENV_FILE"
   fi
-  log "Billing: api ($_cred; caps month \$$BILLING_MONTHLY_CAP / day \$$BILLING_DAILY_CAP / call1 \$$BILLING_CALL1_MAX / call2 \$$BILLING_CALL2_MAX / audit \$$BILLING_AUDIT_MAX / audit_confirm \$$BILLING_AUDIT_CONFIRM_MAX; line reserve \$$BILLING_RESERVE)"
+  log "Billing: api ($_cred; caps month \$$BILLING_MONTHLY_CAP / day \$$BILLING_DAILY_CAP / call1 \$$BILLING_CALL1_MAX / call2 \$$BILLING_CALL2_MAX / audit \$$BILLING_AUDIT_MAX / audit_confirm \$$BILLING_AUDIT_CONFIRM_MAX; line reserve \$$BILLING_RESERVE; actual = reported × $BILLING_COST_MULTIPLIER; cycle from day $BILLING_CYCLE_START_DAY)"
   unset _cred
 else
   log "Billing: subscription (Max plan OAuth)"
@@ -796,7 +796,7 @@ $LINE_TEMPLATE"
     fi
     if [ "$LINE_CLASS" = "E_BUDGET" ]; then
       # 1 回の上限に届いた。再試行は同じ額をもう一度払うだけなので、書けた分でゲートへ進む
-      log "WARN: Line $TRACK reached --max-budget-usd \$$BILLING_CALL1_MAX — no retry, going to gate"
+      log "WARN: Line $TRACK reached --max-budget-usd (actual cap \$$BILLING_CALL1_MAX) — no retry, going to gate"
       break
     fi
     if [ "$LINE_CLASS" = "OK" ]; then

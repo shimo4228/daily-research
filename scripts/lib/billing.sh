@@ -37,7 +37,8 @@ billing_load() {
   fi
   IFS=$'\t' read -r BILLING_MODE BILLING_ENV_FILE BILLING_MONTHLY_CAP BILLING_DAILY_CAP \
     BILLING_CALL1_MAX BILLING_CALL2_MAX BILLING_AUDIT_MAX BILLING_AUDIT_CONFIRM_MAX \
-    BILLING_RESERVE BILLING_AUDIT_RESERVE BILLING_CREDENTIAL BILLING_ANT_PROFILE <<< "$tsv"
+    BILLING_RESERVE BILLING_AUDIT_RESERVE BILLING_CREDENTIAL BILLING_ANT_PROFILE \
+    BILLING_COST_MULTIPLIER BILLING_CYCLE_START_DAY <<< "$tsv"
   if [ "$BILLING_MODE" != "api" ]; then
     BILLING_CREDENTIAL=""
     return 0
@@ -94,27 +95,32 @@ billing_credential_hint() {
 }
 
 # budget_flags <1|2|audit|audit_confirm>: api mode のとき呼び出し 1 回の上限フラグを BUDGET_FLAGS 配列に入れる
-# (1 = 呼1、2 = 呼2、audit / audit_confirm = 呼3 の第 1 段 / 第 2 段の 1 回)。
+# (1 = 呼1、2 = 呼2、audit / audit_confirm = 呼3 の第 1 段 / 第 2 段の 1 回)。*_MAX は実額なので、claude の単位
+# (報告額) に割り戻して渡す — 実額の上限 = 報告額の上限 × cost_multiplier。小数 4 桁で切り捨て、実額の上限を超えない。
 budget_flags() {
+  local cap
   BUDGET_FLAGS=()
   if [ "${BILLING_MODE:-subscription}" = "api" ]; then
     case "$1" in
-      1) BUDGET_FLAGS=(--max-budget-usd "$BILLING_CALL1_MAX") ;;
-      audit) BUDGET_FLAGS=(--max-budget-usd "$BILLING_AUDIT_MAX") ;;
-      audit_confirm) BUDGET_FLAGS=(--max-budget-usd "$BILLING_AUDIT_CONFIRM_MAX") ;;
-      *) BUDGET_FLAGS=(--max-budget-usd "$BILLING_CALL2_MAX") ;;
+      1) cap=$BILLING_CALL1_MAX ;;
+      audit) cap=$BILLING_AUDIT_MAX ;;
+      audit_confirm) cap=$BILLING_AUDIT_CONFIRM_MAX ;;
+      *) cap=$BILLING_CALL2_MAX ;;
     esac
+    cap=$(awk -v c="$cap" -v m="${BILLING_COST_MULTIPLIER:-1}" 'BEGIN { printf "%g", int(c / m * 10000) / 10000 }')
+    BUDGET_FLAGS=(--max-budget-usd "$cap")
   fi
 }
 
 # billing_record <json> <line> <call> [fallback_usd]: api mode の呼び出し費用を台帳に追記する。
 # JSON に費用が無い (timeout で kill された等) ときは fallback_usd (その呼び出しの上限額) を
-# 見積もりとして記録する。追記に失敗したら log して BILLING_LEDGER_BROKEN=1 — 以後の
+# 見積もりとして記録する。報告された費用は spend-add が cost_multiplier を掛けて実額で記録する。追記に失敗したら log して BILLING_LEDGER_BROKEN=1 — 以後の
 # billing_gate が止める (数えられない支出があるまま次の line を始めない)。常に 0 を返す。
 billing_record() {
   [ "${BILLING_MODE:-subscription}" = "api" ] || return 0
   local err
-  if ! err=$(printf '%s' "$1" | python3 "$DR_PY" spend-add "$SPEND_LEDGER" "$DATE" "$2" "$3" "${4:-0}" 2>&1 >/dev/null); then
+  if ! err=$(printf '%s' "$1" | python3 "$DR_PY" spend-add "$SPEND_LEDGER" "$DATE" "$2" "$3" "${4:-0}" \
+    "${BILLING_COST_MULTIPLIER:-1}" 2>&1 >/dev/null); then
     BILLING_LEDGER_BROKEN=1
     _billing_log "ERROR: could not record API spend for $2/$3 in $SPEND_LEDGER: ${err:-no stderr}"
   fi
@@ -140,7 +146,7 @@ billing_gate() {
     return 2
   fi
   out=$(python3 "$DR_PY" spend-gate "$SPEND_LEDGER" "$DATE" "$BILLING_MONTHLY_CAP" \
-    "$BILLING_DAILY_CAP" "${1:-$BILLING_RESERVE}" 2>"$err") || rc=$?
+    "$BILLING_DAILY_CAP" "${1:-$BILLING_RESERVE}" "${BILLING_CYCLE_START_DAY:-1}" 2>"$err") || rc=$?
   if [ "$rc" = "0" ] || { [ "$rc" = "1" ] && [ "${out%%$'\t'*}" = "stop" ]; }; then
     IFS=$'\t' read -r _ SPEND_MONTH SPEND_DAY <<< "$out"
   else

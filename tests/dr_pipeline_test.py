@@ -2433,7 +2433,21 @@ def test_billing_config_defaults_to_subscription(monkeypatch, capsys, tmp_path):
     assert not env_file.startswith("~")
     # monthly / daily / call1 / call2 / audit / audit_confirm / line_reserve / audit_reserve。
     # [audit] が無い (enabled = false) ので line の予約額は呼1 + 呼2 だけ
-    assert usd == ["100", "10", "4", "1.5", "1", "0.25", "5.5", "2.25", "env_file", "default"]
+    # 続いて credential / ant_profile / cost_multiplier / cycle_start_day
+    assert usd == [
+        "100",
+        "10",
+        "4",
+        "1.5",
+        "1",
+        "0.25",
+        "5.5",
+        "2.25",
+        "env_file",
+        "default",
+        "1",
+        "1",
+    ]
 
 
 # --- effort-config ([effort]: 呼1 / 呼2 の --effort) ---
@@ -2532,7 +2546,9 @@ def test_billing_config_api(monkeypatch, capsys, tmp_path):
     )
     rc, out, _ = run_cmd(monkeypatch, capsys, ["billing-config", cfg])
     assert rc == 0
-    assert out.rstrip("\n") == "api\t/x/env\t100\t8\t3\t1\t1\t0.25\t4\t2.25\tenv_file\tdefault"
+    assert (
+        out.rstrip("\n") == "api\t/x/env\t100\t8\t3\t1\t1\t0.25\t4\t2.25\tenv_file\tdefault\t1\t1"
+    )
 
 
 @pytest.mark.unit
@@ -2641,6 +2657,69 @@ def test_spend_add_and_gate(monkeypatch, capsys, tmp_path):
     # 月の残額で止まる
     rc, _, _ = run_cmd(monkeypatch, capsys, ["spend-gate", ledger, "2026-11-02", "8", "8", "5"])
     assert rc == 1
+
+
+@pytest.mark.unit
+def test_spend_add_applies_cost_multiplier(monkeypatch, capsys, tmp_path):
+    # Console の実額は claude の報告額より高い (ant、2026-11-19〜)。台帳には実額を書き、報告額を残す
+    ledger = str(tmp_path / "l.jsonl")
+    rc, out, _ = run_cmd(
+        monkeypatch,
+        capsys,
+        ["spend-add", ledger, "2026-12-21", "wide", "call1", "4", "1.5"],
+        '{"total_cost_usd": 2.0}',
+    )
+    assert rc == 0 and out.strip() == "3.0000"
+    row = json.loads(open(ledger, encoding="utf-8").read())
+    assert row["cost_usd"] == 3.0 and row["reported_usd"] == 2.0 and row["cost_multiplier"] == 1.5
+    # 費用の無い呼び出しの見積もり (fallback = 実額の上限) には倍率を掛けない
+    run_cmd(
+        monkeypatch, capsys, ["spend-add", ledger, "2026-12-21", "wide", "call2", "1.5", "1.5"], ""
+    )
+    row2 = json.loads(open(ledger, encoding="utf-8").read().splitlines()[1])
+    assert row2["cost_usd"] == 1.5 and row2["estimated"] is True and "reported_usd" not in row2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mult", ["0.5", "6"])
+def test_spend_add_rejects_out_of_range_multiplier(monkeypatch, capsys, tmp_path, mult):
+    ledger = tmp_path / "l.jsonl"
+    rc, _, err = run_cmd(
+        monkeypatch,
+        capsys,
+        ["spend-add", str(ledger), "2026-12-21", "wide", "call1", "4", mult],
+        '{"total_cost_usd": 2.0}',
+    )
+    assert rc == 64 and "cost_multiplier" in err
+    assert not ledger.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "date_s,expected",
+    [
+        # 付与日 (20 日) 以降は当月 20 日から、前は前月 20 日から
+        ("2026-12-20", 3.0),  # 12-20〜2027-01-19: 12-20 と 01-01 (12-19 は前の期間)
+        ("2026-12-19", 6.0),  # 11-20〜12-19: 11-20 と 12-19 (11-19 は前の期間)
+        ("2027-01-05", 3.0),  # 年をまたぐ: 12-20〜2027-01-19 (01-20 は次の期間)
+    ],
+)
+def test_spend_gate_counts_from_cycle_start_day(monkeypatch, capsys, tmp_path, date_s, expected):
+    rows = [
+        ("2026-11-19", 100.0),
+        ("2026-11-20", 1.0),
+        ("2026-12-19", 5.0),
+        ("2026-12-20", 2.0),
+        ("2027-01-01", 1.0),
+        ("2027-01-20", 50.0),
+    ]
+    text = "".join(json.dumps({"date": d, "cost_usd": c}) + "\n" for d, c in rows)
+    ledger = _write(tmp_path, "l.jsonl", text)
+    rc, out, _ = run_cmd(
+        monkeypatch, capsys, ["spend-gate", ledger, date_s, "1000", "100", "1", "20"]
+    )
+    month = float(out.split("\t")[1])
+    assert rc == 0 and month == expected
 
 
 @pytest.mark.unit

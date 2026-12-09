@@ -51,6 +51,9 @@ run を止める（launchd の job を 2026-12-10 に bootout 済み）。再開
 
 ## 再開の手順
 
+再開は付与日（20 日）以降にする。台帳の 2026-12-19 までの行は報告額のままで、倍率を掛けない。付与日より前に
+再開すると、11-20〜12-19 の期間の合計を実額より約 3 割低く数える。
+
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shimomoto.daily-research.plist
 ```

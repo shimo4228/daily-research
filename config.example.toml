@@ -74,6 +74,12 @@ call1_max_usd = 4
 call2_max_usd = 1.5
 audit_max_usd = 1           # audit stage 1, per note
 audit_confirm_max_usd = 0.25  # audit stage 2, per candidate
+# All caps and *_max_usd above are actual (billed) dollars. If your Console bill is higher than
+# the total_cost_usd claude reports, set the measured ratio here (1..5): the ledger records
+# reported × cost_multiplier and --max-budget-usd gets *_max_usd / cost_multiplier.
+# cost_multiplier = 1.0
+# The monthly cap counts from this day of the month (1..28), e.g. the day your credit renews.
+# cycle_start_day = 1
 
 # === Lines (tracks) — per-repo in-context research (ADR-0008 / ADR-0010 / ADR-0017) ===
 # Each track is a research LINE mapped 1:1 to a research repository via a

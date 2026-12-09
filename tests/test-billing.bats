@@ -272,6 +272,18 @@ calls_of() { grep -c "kind=$1" "$MOCK_HOME/.calls" || true; }
   [ "$(grep -c "$FAKE_KEY" "$(log_file)" || true)" -eq 0 ]
 }
 
+@test "api mode with cost_multiplier: --max-budget-usd is the actual cap divided back, ledger holds actual spend" {
+  # Console の実額が報告額の倍率 m のとき、上限は実額で書き、claude には cap / m を渡し、台帳は報告額 × m
+  write_config "$BILLING_BLOCK
+cost_multiplier = 2
+cycle_start_day = 20"
+  run run_script
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "kind=repo-research-protocol key=$FAKE_KEY budget=2 " "$MOCK_HOME/.calls")" -eq 2 ]
+  [ "$(python3 -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if (r:=json.loads(l))["call"] == "call1" and r["cost_usd"] == 4.0 and r["reported_usd"] == 2.0 and r["cost_multiplier"] == 2.0))' "$(ledger)")" -eq 2 ]
+  grep -q 'actual = reported × 2; cycle from day 20' "$(log_file)"
+}
+
 @test "subscription mode: inherited ANTHROPIC_API_KEY is dropped, no cap flag, no ledger" {
   write_config ""
   run run_script
