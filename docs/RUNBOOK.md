@@ -404,14 +404,17 @@ cp past_topics.json.bak past_topics.json
 
 ### Disable Automation
 
+Use `-w`: it records the job as disabled, so it stays off after a reboot. A plain `unload` (or
+`bootout`) only lasts until the next login, when launchd loads every plist in `~/Library/LaunchAgents` again.
+
 ```bash
-launchctl unload ~/Library/LaunchAgents/com.daily-research.plist
+launchctl unload -w ~/Library/LaunchAgents/com.daily-research.plist
 ```
 
 ### Re-enable Automation
 
 ```bash
-launchctl load ~/Library/LaunchAgents/com.daily-research.plist
+launchctl load -w ~/Library/LaunchAgents/com.daily-research.plist
 ```
 
 ## Schedule

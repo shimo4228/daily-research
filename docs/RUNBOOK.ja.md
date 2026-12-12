@@ -387,14 +387,17 @@ cp past_topics.json.bak past_topics.json
 
 ### 自動実行の停止
 
+`-w` を付ける。ジョブを無効として記録するので、再起動しても止まったままになる。`-w` なしの `unload`（や
+`bootout`）は次のログインまでしか効かず、launchd が `~/Library/LaunchAgents` の plist をすべて読み込み直す。
+
 ```bash
-launchctl unload ~/Library/LaunchAgents/com.daily-research.plist
+launchctl unload -w ~/Library/LaunchAgents/com.daily-research.plist
 ```
 
 ### 自動実行の再開
 
 ```bash
-launchctl load ~/Library/LaunchAgents/com.daily-research.plist
+launchctl load -w ~/Library/LaunchAgents/com.daily-research.plist
 ```
 
 ## スケジュール
