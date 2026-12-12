@@ -1,7 +1,8 @@
 # 月 $100 で 1 日 2 本を続ける
 
 著者の指示（2026-12-10）: Max plan の API クレジット（月 $100、2026-11-20 付与）を使い切ったので、次の付与まで
-run を止める（launchd の job を 2026-12-10 に bootout 済み）。再開後は 1 日 2 本のまま、月 $100 に収める。
+run を止める（launchd の job を 2026-12-10 に bootout した。bootout だけでは再起動で登録が戻り、2026-12-13 に
+1 回走ったので、同日に bootout と `launchctl disable` で止め直した）。再開後は 1 日 2 本のまま、月 $100 に収める。
 
 ## 実測（2026-12-10、Console の cost CSV 2026-11-10〜12-09 と `state/api-spend.jsonl`）
 
@@ -54,8 +55,16 @@ run を止める（launchd の job を 2026-12-10 に bootout 済み）。再開
 再開は付与日（20 日）以降にする。台帳の 2026-12-19 までの行は報告額のままで、倍率を掛けない。付与日より前に
 再開すると、11-20〜12-19 の期間の合計を実額より約 3 割低く数える。
 
+job は `launchctl disable` で無効にしてあるので、enable してから bootstrap する（enable を飛ばすと bootstrap が
+失敗する）。
+
 ```bash
+launchctl enable gui/$(id -u)/com.shimomoto.daily-research
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shimomoto.daily-research.plist
 ```
+
+止めるときは `launchctl bootout gui/$(id -u)/com.shimomoto.daily-research` に続けて
+`launchctl disable gui/$(id -u)/com.shimomoto.daily-research` を打つ。bootout は今の起動中だけ登録を外し、
+disable が再起動後の読み込みを止める。
 
 実行者: この repo のセッション。3・4 は Review に `/code-review medium`（課金ゲートの判定が変わる）。
