@@ -55,10 +55,13 @@ run を止める（launchd の job を 2026-12-10 に bootout した。bootout �
 再開は付与日（20 日）以降にする。台帳の 2026-12-19 までの行は報告額のままで、倍率を掛けない。付与日より前に
 再開すると、11-20〜12-19 の期間の合計を実額より約 3 割低く数える。
 
-job は `launchctl disable` で無効にしてあるので、enable してから bootstrap する（enable を飛ばすと bootstrap が
+著者の指示（2026-12-13）で定期実行をやめ、`~/Library/LaunchAgents/com.shimomoto.daily-research.plist` を消した。
+再開の予定は無い。再び回すときは、repo 直下にある同じ内容の写し（gitignore 対象）を `~/Library/LaunchAgents/` に
+置いてから、enable して bootstrap する（job は `launchctl disable` で無効のままなので、enable を飛ばすと bootstrap が
 失敗する）。
 
 ```bash
+cp ~/MyAI_Lab/daily-research/com.shimomoto.daily-research.plist ~/Library/LaunchAgents/
 launchctl enable gui/$(id -u)/com.shimomoto.daily-research
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.shimomoto.daily-research.plist
 ```
